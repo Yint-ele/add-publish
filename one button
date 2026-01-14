@@ -1,0 +1,1357 @@
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog
+import json
+import os
+import csv
+import datetime
+import threading
+import time
+import webbrowser
+import pyperclip
+import requests
+from openai import OpenAI
+from PIL import Image, ImageTk
+from typing import Dict, Any, List, Optional, Tuple
+import sys
+import re
+import base64
+
+# =================配置区=================
+CONFIG_FILE = "content_config.json"
+DEFAULT_OUTPUT_DIR = "generated_articles"
+LOG_FILE = "generation_log.csv"
+IMAGE_DIR = os.path.join(DEFAULT_OUTPUT_DIR, "images")
+PUBLISH_CONFIG_FILE = "publish_config.json"
+FUNCTION_MODULES_FILE = "function_modules.json"  # 功能模块配置文件
+
+if not os.path.exists(IMAGE_DIR):
+    os.makedirs(IMAGE_DIR)
+
+# 默认功能模块结构
+DEFAULT_FUNCTION_MODULES = {
+    "信号接口": ["SIM", "NFC", "Audio", "HDMI", "DisplayPort", "VGA", "DVI"],
+    "通讯接口": ["USB", "Type-C", "RJ45", "RS232", "RS485", "CAN", "I2C", "SPI", "UART"],
+    "数据接口": ["SATA", "PCIe", "M.2", "NVMe", "SD卡", "TF卡", "CF卡"],
+    "直流电源接口": ["DC插座", "USB供电", "Type-C PD", "航空插头", "端子台"],
+    "交流电源接口": ["AC插座", "工业插座", "防水插座", "三相插座"],
+    "汽车电子": ["OBD接口", "CAN总线", "LIN总线", "车规USB", "车规Type-C"]
+}
+
+# 每个二级选项对应的内容模板库（示例）
+CONTENT_TEMPLATES = {
+    "SIM": {
+        "name": "SIM卡接口保护方案",
+        "content": """【SIM卡接口ESD防护方案】
+
+1. 应用背景
+SIM卡接口是移动设备中易受ESD影响的接口之一，由于用户经常插拔SIM卡，容易产生静电放电。
+
+2. 保护需求
+- ESD防护等级：接触放电±8kV，空气放电±15kV
+- 电容值：<5pF（高速SIM卡）
+- 工作电压：1.8V/3.0V/5.0V
+- 封装：DFN1006-2L, SOD-923
+
+3. 推荐方案
+型号：ESD0524P
+- 双向ESD保护
+- 工作电压：5V
+- 钳位电压：12V
+- 电容：3pF
+- 封装：DFN1006-2L
+
+4. 布局建议
+- 保护器件尽量靠近SIM卡座
+- 走线尽可能短且直
+- 避免保护器件后有过孔"""
+    },
+    "Type-C": {
+        "name": "Type-C接口完整保护方案",
+        "content": """【Type-C接口全保护方案】
+
+1. 端口特性
+- 支持USB 3.1 Gen2 (10Gbps)
+- 支持PD3.0 100W供电
+- 支持DisplayPort Alt Mode
+- CC1/CC2引脚用于连接检测和供电协商
+
+2. 保护需求
+- VBUS线：过压过流保护
+- CC/SBU线：ESD保护
+- D+/D-线：ESD和过压保护
+- 高速数据线：低电容ESD保护
+
+3. 推荐器件
+3.1 VBUS保护：OVP0524H
+   - 过压保护：5.8V触发
+   - 过流保护：3A
+   - 封装：DFN2020-6L
+
+3.2 CC/SBU保护：ESD0321T
+   - 工作电压：20V
+   - 电容：0.5pF
+   - 封装：SOD-923
+
+3.3 高速数据线保护：TVS0521S
+   - 电容：0.3pF
+   - 峰值脉冲功率：50W
+   - 封装：DFN1006-2L
+
+4. 电路设计要点
+- 每个CC引脚都需要独立保护
+- VBUS保护应放在连接器后第一位置
+- 高速信号线保护要求电容匹配"""
+    },
+    "USB": {
+        "name": "USB接口保护方案",
+        "content": """【USB接口标准保护方案】
+
+1. 接口标准
+- USB 2.0: 480Mbps
+- USB 3.0: 5Gbps
+- 供电能力：5V/500mA（标准）, 5V/3A（快充）
+
+2. 主要威胁
+- 热插拔引起的浪涌
+- 静电放电（ESD）
+- 电源线短路
+- 数据线电压异常
+
+3. 保护方案
+3.1 数据线保护：ESD0521P
+   - 双向保护
+   - 电容：3pF
+   - 工作电压：5V
+
+3.2 电源线保护：OVC0524H
+   - 过压过流保护
+   - 响应时间：<1μs
+   - 封装：SOT-23-5
+
+4. 应用注意事项
+- 保护器件尽量靠近USB接口
+- 电源线保护应先于数据线保护
+- 考虑USB OTG应用的特殊需求"""
+    }
+}
+
+# 平台发布配置模板
+PLATFORM_TEMPLATES = {
+    "微信公众号": {
+        "name": "微信公众号",
+        "type": "manual",
+        "url": "https://mp.weixin.qq.com/",
+        "max_length": 20000
+    },
+    "知乎专栏": {
+        "name": "知乎专栏",
+        "type": "manual",
+        "url": "https://zhuanlan.zhihu.com/",
+        "max_length": 50000
+    },
+    "CSDN博客": {
+        "name": "CSDN博客",
+        "type": "manual",
+        "url": "https://blog.csdn.net/",
+        "max_length": 50000
+    },
+    "语雀文档": {
+        "name": "语雀文档",
+        "type": "manual",
+        "url": "https://www.yuque.com/",
+        "max_length": 100000
+    }
+}
+
+# ========================================
+
+class FunctionModulesManager:
+    """功能模块管理器"""
+    
+    def __init__(self):
+        self.modules = self.load_modules()
+        self.selected_modules = []  # 存储选中的模块路径，如 ["信号接口/SIM", "通讯接口/USB"]
+    
+    def load_modules(self):
+        """加载功能模块配置"""
+        if os.path.exists(FUNCTION_MODULES_FILE):
+            try:
+                with open(FUNCTION_MODULES_FILE, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except:
+                return DEFAULT_FUNCTION_MODULES.copy()
+        return DEFAULT_FUNCTION_MODULES.copy()
+    
+    def save_modules(self):
+        """保存功能模块配置"""
+        try:
+            with open(FUNCTION_MODULES_FILE, 'w', encoding='utf-8') as f:
+                json.dump(self.modules, f, ensure_ascii=False, indent=2)
+            return True
+        except Exception as e:
+            print(f"保存功能模块失败: {e}")
+            return False
+    
+    def get_module_content(self, module_path):
+        """获取模块内容（从模板库或自定义）"""
+        # module_path格式: "一级模块/二级模块"
+        parts = module_path.split('/')
+        if len(parts) != 2:
+            return None
+        
+        primary, secondary = parts
+        
+        # 先检查模板库
+        if secondary in CONTENT_TEMPLATES:
+            return CONTENT_TEMPLATES[secondary]["content"]
+        
+        # 这里可以扩展从其他来源获取内容
+        return f"【{secondary}】技术内容模板\n\n此为{secondary}模块的技术内容，可在此处添加详细的技术说明、参数、应用方案等。"
+
+class FunctionModulesWindow:
+    """功能模块选择窗口"""
+    
+    def __init__(self, parent, modules_manager, callback):
+        self.parent = parent
+        self.modules_manager = modules_manager
+        self.callback = callback  # 选择完成后的回调函数
+        self.selected_modules = modules_manager.selected_modules.copy()
+        
+        self.window = tk.Toplevel(parent)
+        self.window.title("功能模块选择")
+        self.window.geometry("800x600")
+        
+        # 创建主框架
+        main_frame = ttk.Frame(self.window, padding=10)
+        main_frame.pack(fill="both", expand=True)
+        
+        # 标题
+        title_label = ttk.Label(main_frame, text="请选择功能模块", font=("微软雅黑", 12, "bold"))
+        title_label.pack(pady=(0, 10))
+        
+        # 创建双列布局
+        columns_frame = ttk.Frame(main_frame)
+        columns_frame.pack(fill="both", expand=True, pady=10)
+        
+        # 左侧：一级模块
+        left_frame = ttk.LabelFrame(columns_frame, text="一级模块", padding=10)
+        left_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        
+        # 一级模块列表框
+        left_scroll = ttk.Scrollbar(left_frame)
+        left_scroll.pack(side="right", fill="y")
+        
+        self.primary_listbox = tk.Listbox(left_frame, selectmode="single", 
+                                         font=("微软雅黑", 10),
+                                         yscrollcommand=left_scroll.set)
+        self.primary_listbox.pack(fill="both", expand=True)
+        left_scroll.config(command=self.primary_listbox.yview)
+        
+        # 绑定选择事件
+        self.primary_listbox.bind('<<ListboxSelect>>', self.on_primary_select)
+        
+        # 中间：二级模块
+        middle_frame = ttk.LabelFrame(columns_frame, text="二级模块", padding=10)
+        middle_frame.pack(side="left", fill="both", expand=True, padx=5)
+        
+        # 二级模块列表框（多选）
+        middle_scroll = ttk.Scrollbar(middle_frame)
+        middle_scroll.pack(side="right", fill="y")
+        
+        self.secondary_listbox = tk.Listbox(middle_frame, selectmode="multiple",
+                                          font=("微软雅黑", 10),
+                                          yscrollcommand=middle_scroll.set,
+                                          selectbackground="#4CAF50",
+                                          selectforeground="white")
+        self.secondary_listbox.pack(fill="both", expand=True)
+        middle_scroll.config(command=self.secondary_listbox.yview)
+        
+        # 绑定双击事件
+        self.secondary_listbox.bind('<Double-Button-1>', self.on_double_click_add)
+        
+        # 右侧：已选模块
+        right_frame = ttk.LabelFrame(columns_frame, text="已选模块", padding=10)
+        right_frame.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        
+        # 已选模块列表框
+        right_scroll = ttk.Scrollbar(right_frame)
+        right_scroll.pack(side="right", fill="y")
+        
+        self.selected_listbox = tk.Listbox(right_frame, font=("微软雅黑", 10),
+                                         yscrollcommand=right_scroll.set)
+        self.selected_listbox.pack(fill="both", expand=True)
+        right_scroll.config(command=self.selected_listbox.yview)
+        
+        # 按钮框架
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(fill="x", pady=10)
+        
+        # 添加按钮（修复：添加缺少的按钮）
+        add_btn = tk.Button(button_frame, text="➕ 添加到已选",
+                          command=self.add_to_selection, width=15)
+        add_btn.pack(side="left", padx=5)
+        
+        # 编辑按钮
+        edit_btn = tk.Button(button_frame, text="✏️ 编辑模块库",
+                           command=self.edit_modules, width=15)
+        edit_btn.pack(side="left", padx=5)
+        
+        # 清空按钮
+        clear_btn = tk.Button(button_frame, text="🗑️ 清空选择",
+                            command=self.clear_selection, width=15)
+        clear_btn.pack(side="left", padx=5)
+        
+        # 确定按钮
+        confirm_btn = tk.Button(button_frame, text="✅ 确定",
+                              command=self.confirm_selection,
+                              bg="#4CAF50", fg="white", width=15)
+        confirm_btn.pack(side="right", padx=5)
+        
+        # 取消按钮
+        cancel_btn = tk.Button(button_frame, text="取消",
+                             command=self.window.destroy, width=15)
+        cancel_btn.pack(side="right", padx=5)
+        
+        # 初始化列表
+        self.load_primary_modules()
+        self.update_selected_list()
+    
+    def load_primary_modules(self):
+        """加载一级模块"""
+        self.primary_listbox.delete(0, tk.END)
+        for module in self.modules_manager.modules.keys():
+            self.primary_listbox.insert(tk.END, module)
+        
+        # 默认选择第一个
+        if self.primary_listbox.size() > 0:
+            self.primary_listbox.selection_set(0)
+            self.on_primary_select(None)
+    
+    def on_primary_select(self, event):
+        """一级模块选择事件"""
+        selection = self.primary_listbox.curselection()
+        if not selection:
+            return
+        
+        primary_module = self.primary_listbox.get(selection[0])
+        
+        # 加载对应的二级模块
+        self.secondary_listbox.delete(0, tk.END)
+        if primary_module in self.modules_manager.modules:
+            for secondary in self.modules_manager.modules[primary_module]:
+                self.secondary_listbox.insert(tk.END, secondary)
+    
+    def on_double_click_add(self, event):
+        """双击二级模块时自动添加"""
+        # 确保点击发生在列表项上
+        widget = event.widget
+        selection = widget.curselection()
+        if selection:
+            # 直接调用添加方法
+            self.add_to_selection()
+    
+    def add_to_selection(self):
+        """添加选中的二级模块到已选列表 - 修复版本"""
+        # 1. 获取一级模块选择
+        primary_selection = self.primary_listbox.curselection()
+        
+        # 如果一级没有显式选中，但有内容，默认使用第一项
+        if not primary_selection and self.primary_listbox.size() > 0:
+            primary_selection = (0,)
+        
+        # 2. 获取二级模块选择
+        secondary_selections = self.secondary_listbox.curselection()
+        
+        # 如果二级没有标准选择，尝试获取激活项
+        if not secondary_selections:
+            active_index = self.secondary_listbox.index(tk.ACTIVE)
+            if active_index >= 0:  # 有激活项
+                secondary_selections = (active_index,)
+        
+        # 3. 检查最终选择状态
+        if not primary_selection:
+            messagebox.showwarning("提示", "请先选择一级模块")
+            return
+            
+        if not secondary_selections:
+            messagebox.showwarning("提示", "请在二级模块列表中点击选择模块")
+            return
+        
+        primary_module = self.primary_listbox.get(primary_selection[0])
+        
+        # 4. 添加选中的模块
+        added_count = 0
+        for idx in secondary_selections:
+            secondary_module = self.secondary_listbox.get(idx)
+            module_path = f"{primary_module}/{secondary_module}"
+            
+            if module_path not in self.selected_modules:
+                self.selected_modules.append(module_path)
+                added_count += 1
+                print(f"已添加模块: {module_path}")
+        
+        # 5. 更新界面
+        if added_count > 0:
+            self.update_selected_list()
+        else:
+            messagebox.showinfo("提示", "所选模块已存在于已选列表中")
+    
+    def update_selected_list(self):
+        """更新已选模块列表"""
+        self.selected_listbox.delete(0, tk.END)
+        for module_path in self.selected_modules:
+            # 显示友好的格式
+            display_text = module_path.replace('/', ' → ')
+            self.selected_listbox.insert(tk.END, display_text)
+    
+    def clear_selection(self):
+        """清空已选模块"""
+        self.selected_modules.clear()
+        self.update_selected_list()
+    
+    def edit_modules(self):
+        """编辑模块库"""
+        EditModulesWindow(self.window, self.modules_manager, self.refresh_modules)
+    
+    def refresh_modules(self):
+        """刷新模块列表"""
+        self.load_primary_modules()
+        self.update_selected_list()
+    
+    def confirm_selection(self):
+        """确认选择"""
+        self.modules_manager.selected_modules = self.selected_modules.copy()
+        if self.callback:
+            self.callback(self.selected_modules)
+        self.window.destroy()
+
+class EditModulesWindow:
+    """编辑模块库窗口"""
+    
+    def __init__(self, parent, modules_manager, callback):
+        self.parent = parent
+        self.modules_manager = modules_manager
+        self.callback = callback
+        
+        self.window = tk.Toplevel(parent)
+        self.window.title("编辑功能模块库")
+        self.window.geometry("600x500")
+        
+        # 创建主框架
+        main_frame = ttk.Frame(self.window, padding=10)
+        main_frame.pack(fill="both", expand=True)
+        
+        # 标题
+        title_label = ttk.Label(main_frame, text="编辑功能模块库", 
+                               font=("微软雅黑", 12, "bold"))
+        title_label.pack(pady=(0, 10))
+        
+        # 创建双列布局
+        columns_frame = ttk.Frame(main_frame)
+        columns_frame.pack(fill="both", expand=True, pady=10)
+        
+        # 左侧：一级模块管理
+        left_frame = ttk.LabelFrame(columns_frame, text="一级模块管理", padding=10)
+        left_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        
+        ttk.Label(left_frame, text="一级模块名称:").pack(anchor="w", pady=(0, 5))
+        self.primary_entry = ttk.Entry(left_frame, width=30)
+        self.primary_entry.pack(fill="x", pady=(0, 10))
+        
+        # 一级模块按钮
+        primary_btn_frame = ttk.Frame(left_frame)
+        primary_btn_frame.pack(fill="x", pady=5)
+        
+        tk.Button(primary_btn_frame, text="添加", 
+                 command=self.add_primary_module, width=10).pack(side="left", padx=2)
+        tk.Button(primary_btn_frame, text="删除", 
+                 command=self.delete_primary_module, width=10).pack(side="left", padx=2)
+        
+        # 一级模块列表
+        primary_list_frame = ttk.Frame(left_frame)
+        primary_list_frame.pack(fill="both", expand=True, pady=10)
+        
+        primary_scroll = ttk.Scrollbar(primary_list_frame)
+        primary_scroll.pack(side="right", fill="y")
+        
+        self.primary_edit_listbox = tk.Listbox(primary_list_frame, 
+                                             font=("微软雅黑", 10),
+                                             yscrollcommand=primary_scroll.set)
+        self.primary_edit_listbox.pack(fill="both", expand=True)
+        primary_scroll.config(command=self.primary_edit_listbox.yview)
+        
+        self.primary_edit_listbox.bind('<<ListboxSelect>>', self.on_edit_primary_select)
+        
+        # 右侧：二级模块管理
+        right_frame = ttk.LabelFrame(columns_frame, text="二级模块管理", padding=10)
+        right_frame.pack(side="left", fill="both", expand=True, padx=(5, 0))
+        
+        ttk.Label(right_frame, text="二级模块名称:").pack(anchor="w", pady=(0, 5))
+        self.secondary_entry = ttk.Entry(right_frame, width=30)
+        self.secondary_entry.pack(fill="x", pady=(0, 10))
+        
+        # 二级模块按钮
+        secondary_btn_frame = ttk.Frame(right_frame)
+        secondary_btn_frame.pack(fill="x", pady=5)
+        
+        tk.Button(secondary_btn_frame, text="添加", 
+                 command=self.add_secondary_module, width=10).pack(side="left", padx=2)
+        tk.Button(secondary_btn_frame, text="删除", 
+                 command=self.delete_secondary_module, width=10).pack(side="left", padx=2)
+        
+        # 二级模块列表
+        secondary_list_frame = ttk.Frame(right_frame)
+        secondary_list_frame.pack(fill="both", expand=True, pady=10)
+        
+        secondary_scroll = ttk.Scrollbar(secondary_list_frame)
+        secondary_scroll.pack(side="right", fill="y")
+        
+        self.secondary_edit_listbox = tk.Listbox(secondary_list_frame,
+                                               font=("微软雅黑", 10),
+                                               yscrollcommand=secondary_scroll.set)
+        self.secondary_edit_listbox.pack(fill="both", expand=True)
+        secondary_scroll.config(command=self.secondary_edit_listbox.yview)
+        
+        # 底部按钮
+        button_frame = ttk.Frame(main_frame)
+        button_frame.pack(fill="x", pady=10)
+        
+        tk.Button(button_frame, text="💾 保存", 
+                 command=self.save_modules, bg="#4CAF50", fg="white", width=15).pack(side="right", padx=5)
+        tk.Button(button_frame, text="取消", 
+                 command=self.window.destroy, width=15).pack(side="right", padx=5)
+        
+        # 初始化
+        self.load_edit_modules()
+        self.current_primary = None
+    
+    def load_edit_modules(self):
+        """加载编辑模块"""
+        self.primary_edit_listbox.delete(0, tk.END)
+        for module in self.modules_manager.modules.keys():
+            self.primary_edit_listbox.insert(tk.END, module)
+    
+    def on_edit_primary_select(self, event):
+        """编辑时一级模块选择事件"""
+        selection = self.primary_edit_listbox.curselection()
+        if not selection:
+            return
+        
+        self.current_primary = self.primary_edit_listbox.get(selection[0])
+        
+        # 加载对应的二级模块
+        self.secondary_edit_listbox.delete(0, tk.END)
+        if self.current_primary in self.modules_manager.modules:
+            for secondary in self.modules_manager.modules[self.current_primary]:
+                self.secondary_edit_listbox.insert(tk.END, secondary)
+    
+    def add_primary_module(self):
+        """添加一级模块"""
+        module_name = self.primary_entry.get().strip()
+        if not module_name:
+            messagebox.showwarning("提示", "请输入一级模块名称")
+            return
+        
+        if module_name in self.modules_manager.modules:
+            messagebox.showwarning("提示", "该一级模块已存在")
+            return
+        
+        # 添加到模块库
+        self.modules_manager.modules[module_name] = []
+        
+        # 更新列表
+        self.primary_edit_listbox.insert(tk.END, module_name)
+        self.primary_entry.delete(0, tk.END)
+    
+    def delete_primary_module(self):
+        """删除一级模块"""
+        selection = self.primary_edit_listbox.curselection()
+        if not selection:
+            return
+        
+        module_name = self.primary_edit_listbox.get(selection[0])
+        
+        if messagebox.askyesno("确认", f"确定要删除一级模块 '{module_name}' 及其所有子模块吗？"):
+            # 从模块库中删除
+            if module_name in self.modules_manager.modules:
+                del self.modules_manager.modules[module_name]
+            
+            # 更新列表
+            self.primary_edit_listbox.delete(selection[0])
+            self.secondary_edit_listbox.delete(0, tk.END)
+            self.current_primary = None
+    
+    def add_secondary_module(self):
+        """添加二级模块"""
+        if not self.current_primary:
+            messagebox.showwarning("提示", "请先选择一级模块")
+            return
+        
+        module_name = self.secondary_entry.get().strip()
+        if not module_name:
+            messagebox.showwarning("提示", "请输入二级模块名称")
+            return
+        
+        # 检查是否已存在
+        if module_name in self.modules_manager.modules[self.current_primary]:
+            messagebox.showwarning("提示", "该二级模块已存在")
+            return
+        
+        # 添加到模块库
+        self.modules_manager.modules[self.current_primary].append(module_name)
+        
+        # 更新列表
+        self.secondary_edit_listbox.insert(tk.END, module_name)
+        self.secondary_entry.delete(0, tk.END)
+    
+    def delete_secondary_module(self):
+        """删除二级模块"""
+        if not self.current_primary:
+            return
+        
+        selection = self.secondary_edit_listbox.curselection()
+        if not selection:
+            return
+        
+        module_name = self.secondary_edit_listbox.get(selection[0])
+        
+        if messagebox.askyesno("确认", f"确定要删除二级模块 '{module_name}' 吗？"):
+            # 从模块库中删除
+            if module_name in self.modules_manager.modules[self.current_primary]:
+                self.modules_manager.modules[self.current_primary].remove(module_name)
+            
+            # 更新列表
+            self.secondary_edit_listbox.delete(selection[0])
+    
+    def save_modules(self):
+        """保存模块库"""
+        if self.modules_manager.save_modules():
+            messagebox.showinfo("成功", "模块库已保存")
+            if self.callback:
+                self.callback()
+            self.window.destroy()
+        else:
+            messagebox.showerror("错误", "保存模块库失败")
+
+class ContentStationApp:
+    def __init__(self, root):
+        try:
+            self.root = root
+            self.root.title("🧠 音特电子知识大脑 V4.0 (模块化版本)")
+            self.root.geometry("1100x850")  # 增加高度以适应新添加的发布平台区域
+            
+            self.style = ttk.Style()
+            self.style.theme_use('clam')
+            
+            # 初始化管理器
+            self.function_modules = FunctionModulesManager()
+            
+            if not os.path.exists(DEFAULT_OUTPUT_DIR):
+                os.makedirs(DEFAULT_OUTPUT_DIR)
+            
+            self.config = self.load_config()
+            
+            # 创建主容器
+            self.main_container = ttk.Frame(root)
+            self.main_container.pack(fill="both", expand=True)
+            
+            # 配置主容器grid - 增加行数以容纳新区域
+            self.main_container.grid_columnconfigure(0, weight=1)
+            for i in range(8):  # 从7增加到8行
+                self.main_container.grid_rowconfigure(i, weight=0)
+            self.main_container.grid_rowconfigure(5, weight=1)  # 预览区域调整到第6行
+            
+            # ========== 顶部API设置区 ==========
+            api_frame = ttk.LabelFrame(self.main_container, text="API设置", padding=8)
+            api_frame.grid(row=0, column=0, sticky="ew", padx=10, pady=4)
+            
+            # 配置API框架的列权重 - 紧凑布局
+            api_frame.columnconfigure(0, weight=0, minsize=80)
+            api_frame.columnconfigure(1, weight=1, minsize=120)
+            api_frame.columnconfigure(2, weight=0, minsize=50)
+            api_frame.columnconfigure(3, weight=1, minsize=120)
+            api_frame.columnconfigure(4, weight=0, minsize=90)
+            api_frame.columnconfigure(5, weight=0, minsize=50)
+            
+            # 文字API设置
+            ttk.Label(api_frame, text="文字API Key:").grid(row=0, column=0, padx=3, pady=4, sticky="w")
+            self.entry_text_api = ttk.Entry(api_frame, width=20, show="*")
+            self.entry_text_api.grid(row=0, column=1, padx=3, pady=4, sticky="ew")
+            self.entry_text_api.insert(0, self.config.get("text_api_key", ""))
+            
+            ttk.Label(api_frame, text="模型:").grid(row=0, column=2, padx=3, pady=4, sticky="w")
+            self.combo_text_model = ttk.Combobox(api_frame, 
+                                               values=["deepseek-chat", "gpt-4", "gpt-3.5-turbo"], 
+                                               state="readonly", width=15)
+            self.combo_text_model.grid(row=0, column=3, padx=3, pady=4, sticky="ew")
+            self.combo_text_model.current(0)
+            
+            self.btn_test_text_api = tk.Button(api_frame, text="测试文字API", 
+                                             command=self.test_text_api, width=12)
+            self.btn_test_text_api.grid(row=0, column=4, padx=3, pady=4)
+            
+            # 图片API设置
+            ttk.Label(api_frame, text="图片API:").grid(row=1, column=0, padx=3, pady=4, sticky="w")
+            self.combo_image_api = ttk.Combobox(api_frame, 
+                                              values=["Stable Diffusion XL", "DALL-E 3"], 
+                                              state="readonly", width=15)
+            self.combo_image_api.grid(row=1, column=1, padx=3, pady=4, sticky="ew")
+            self.combo_image_api.current(0)
+            
+            ttk.Label(api_frame, text="图片API Key:").grid(row=1, column=2, padx=3, pady=4, sticky="w")
+            self.entry_image_api = ttk.Entry(api_frame, width=20, show="*")
+            self.entry_image_api.grid(row=1, column=3, padx=3, pady=4, sticky="ew")
+            self.entry_image_api.insert(0, self.config.get("image_api_key", ""))
+            
+            self.btn_test_image_api = tk.Button(api_frame, text="测试图片API", 
+                                              command=self.test_image_api, width=12)
+            self.btn_test_image_api.grid(row=1, column=4, padx=3, pady=4)
+            
+            # ========== 文章元数据区 ==========
+            meta_frame = ttk.LabelFrame(self.main_container, text="文章元数据", padding=8)
+            meta_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
+            
+            # 配置元数据框架的列权重 - 更紧凑的布局
+            for i in range(8):
+                meta_frame.columnconfigure(i, weight=0)
+            meta_frame.columnconfigure(1, weight=1, minsize=120)
+            meta_frame.columnconfigure(3, weight=1, minsize=120)
+            meta_frame.columnconfigure(5, weight=1)
+            
+            # 第一行：标题和功能模块
+            ttk.Label(meta_frame, text="文章标题:").grid(row=0, column=0, padx=3, pady=6, sticky="w")
+            self.entry_title = ttk.Entry(meta_frame, width=25, font=('微软雅黑', 10, 'bold'))
+            self.entry_title.grid(row=0, column=1, padx=3, pady=6, sticky="ew", columnspan=2)
+            self.entry_title.insert(0, self.config.get("title", ""))
+            
+            self.btn_function_modules = tk.Button(meta_frame, text="📁 选择功能模块", 
+                                                command=self.open_function_modules,
+                                                bg="#FF9800", fg="white", font=("微软雅黑", 9))
+            self.btn_function_modules.grid(row=0, column=3, padx=8, pady=6)
+            
+            self.lbl_selected_modules = ttk.Label(meta_frame, text="未选择模块", 
+                                                 font=("微软雅黑", 8), foreground="#666")
+            self.lbl_selected_modules.grid(row=0, column=4, columnspan=3, padx=3, pady=6, sticky="w")
+            
+            # 第二行：核心关键词和目标读者
+            ttk.Label(meta_frame, text="核心关键词:").grid(row=1, column=0, padx=3, pady=4, sticky="w")
+            self.entry_keywords = ttk.Entry(meta_frame, width=18)
+            self.entry_keywords.grid(row=1, column=1, padx=3, pady=4, sticky="ew")
+            self.entry_keywords.insert(0, self.config.get("keywords", ""))
+            
+            ttk.Label(meta_frame, text="目标读者:").grid(row=1, column=2, padx=3, pady=4, sticky="w")
+            self.combo_audience = ttk.Combobox(meta_frame, 
+                                              values=["专业研发工程师", "系统架构师", "产品经理", "技术极客", 
+                                                      "初学者", "项目经理", "技术总监"], 
+                                              state="readonly", width=16)
+            self.combo_audience.grid(row=1, column=3, padx=3, pady=4, sticky="ew")
+            self.combo_audience.current(0)
+            
+            # 第三行：技术深度和字数要求
+            ttk.Label(meta_frame, text="技术深度:").grid(row=2, column=0, padx=3, pady=4, sticky="w")
+            self.combo_tone = ttk.Combobox(meta_frame, 
+                                          values=["硬核技术拆解", "方案选型对比", "实战避坑指南", "行业趋势分析",
+                                                  "入门教程", "高级优化", "源码分析"], 
+                                          state="readonly", width=16)
+            self.combo_tone.grid(row=2, column=1, padx=3, pady=4, sticky="ew")
+            self.combo_tone.current(0)
+            
+            ttk.Label(meta_frame, text="字数要求 (词):").grid(row=2, column=2, padx=3, pady=4, sticky="w")
+            self.entry_word_count = ttk.Entry(meta_frame, width=10)
+            self.entry_word_count.grid(row=2, column=3, padx=3, pady=4, sticky="w")
+            self.entry_word_count.insert(0, self.config.get("word_count", "500"))
+            
+            # ========== 图片生成设置区 ==========
+            image_frame = ttk.LabelFrame(self.main_container, text="图片生成设置", padding=8)
+            image_frame.grid(row=2, column=0, sticky="ew", padx=10, pady=4)
+            
+            # 配置列权重 - 紧凑布局
+            for i in range(9):
+                image_frame.columnconfigure(i, weight=0)
+            image_frame.columnconfigure(1, weight=2, minsize=150)
+            image_frame.columnconfigure(3, weight=0, minsize=80)
+            image_frame.columnconfigure(5, weight=0, minsize=60)
+            image_frame.columnconfigure(7, weight=0, minsize=80)
+            
+            # 图片提示词
+            ttk.Label(image_frame, text="图片提示词:").grid(row=0, column=0, padx=3, pady=4, sticky="w")
+            self.entry_image_prompt = ttk.Entry(image_frame, width=30)
+            self.entry_image_prompt.grid(row=0, column=1, padx=3, pady=4, sticky="ew", columnspan=2)
+            self.entry_image_prompt.insert(0, self.config.get("image_prompt", ""))
+            
+            # 图片风格和数量
+            ttk.Label(image_frame, text="图片风格:").grid(row=0, column=3, padx=3, pady=4, sticky="w")
+            self.combo_image_style = ttk.Combobox(image_frame, 
+                                                 values=["技术风格", "创意风格", "未来主义", "简约", "写实", "插画"], 
+                                                 state="readonly", width=10)
+            self.combo_image_style.grid(row=0, column=4, padx=3, pady=4, sticky="ew")
+            self.combo_image_style.current(0)
+            
+            ttk.Label(image_frame, text="数量:").grid(row=0, column=5, padx=3, pady=4, sticky="w")
+            self.combo_image_count = ttk.Combobox(image_frame, values=[1, 2, 3, 4], state="readonly", width=6)
+            self.combo_image_count.grid(row=0, column=6, padx=3, pady=4, sticky="ew")
+            self.combo_image_count.current(0)
+            
+            # 图片尺寸和启用选项
+            ttk.Label(image_frame, text="图片尺寸:").grid(row=1, column=0, padx=3, pady=4, sticky="w")
+            self.combo_image_size = ttk.Combobox(image_frame, 
+                                                values=["1024x1024", "1024x1792", "1792x1024"], 
+                                                state="readonly", width=12)
+            self.combo_image_size.grid(row=1, column=1, padx=3, pady=4, sticky="ew")
+            self.combo_image_size.current(0)
+            
+            self.var_image_mode = tk.BooleanVar(value=self.config.get("image_mode", True))
+            self.chk_image = ttk.Checkbutton(image_frame, text="启用图片生成", variable=self.var_image_mode)
+            self.chk_image.grid(row=1, column=3, padx=10, pady=4, columnspan=2)
+            
+            # ========== 发布平台选择区 ==========
+            platform_frame = ttk.LabelFrame(self.main_container, text="发布平台", padding=8)
+            platform_frame.grid(row=3, column=0, sticky="ew", padx=10, pady=4)
+            
+            # 配置发布平台框架的列权重
+            for i in range(6):
+                platform_frame.columnconfigure(i, weight=0)
+            
+            # 发布平台复选框
+            self.publish_vars = {}
+            platforms = ["微信公众号", "知乎专栏", "CSDN博客", "语雀文档"]
+            
+            for i, platform in enumerate(platforms):
+                var = tk.BooleanVar(value=self.config.get(f"publish_{platform}", False))
+                self.publish_vars[platform] = var
+                chk = ttk.Checkbutton(platform_frame, text=platform, variable=var)
+                chk.grid(row=0, column=i, padx=15, pady=4, sticky="w")
+            
+            # 全选/取消全选按钮
+            select_all_frame = ttk.Frame(platform_frame)
+            select_all_frame.grid(row=0, column=4, columnspan=2, padx=5, pady=4, sticky="e")
+            
+            tk.Button(select_all_frame, text="全选", 
+                     command=self.select_all_platforms, width=8).pack(side="left", padx=2)
+            tk.Button(select_all_frame, text="取消全选", 
+                     command=self.deselect_all_platforms, width=8).pack(side="left", padx=2)
+            
+            # ========== 核心大纲区 ==========
+            outline_frame = ttk.LabelFrame(self.main_container, text="核心大纲", padding=8)
+            outline_frame.grid(row=4, column=0, sticky="ew", padx=10, pady=4)
+            
+            outline_frame.columnconfigure(0, weight=1)
+            outline_frame.columnconfigure(1, weight=1)
+            
+            self.sections_config = [
+                ("1. 相关技术背景 & 行业痛点", "说明技术的背景、痛点。"),
+                ("2. 资料来源 & 重点资料库", "列出来源。")
+            ]
+            self.text_inputs = {}
+            
+            for idx, (label_text, placeholder) in enumerate(self.sections_config):
+                if idx == 0:
+                    frame = ttk.Frame(outline_frame)
+                    frame.grid(row=0, column=0, padx=4, pady=2, sticky="ew")
+                    ttk.Label(frame, text=label_text, font=("微软雅黑", 9, "bold")).pack(anchor="w")
+                    ttk.Label(frame, text=f"ℹ️ {placeholder}", font=("微软雅黑", 7), foreground="#7f8c8d").pack(anchor="w")
+                    txt = tk.Text(frame, height=4, font=("Consolas", 9))
+                    txt.pack(pady=1, fill="x", expand=True)
+                    self.text_inputs[label_text] = txt
+                    txt.insert(tk.END, self.config.get(label_text, ""))
+                elif idx == 1:
+                    frame = ttk.Frame(outline_frame)
+                    frame.grid(row=0, column=1, padx=4, pady=2, sticky="ew")
+                    ttk.Label(frame, text=label_text, font=("微软雅黑", 9, "bold")).pack(anchor="w")
+                    ttk.Label(frame, text=f"ℹ️ {placeholder}", font=("微软雅黑", 7), foreground="#7f8c8d").pack(anchor="w")
+                    txt = tk.Text(frame, height=4, font=("Consolas", 9))
+                    txt.pack(pady=1, fill="x", expand=True)
+                    self.text_inputs[label_text] = txt
+                    txt.insert(tk.END, self.config.get(label_text, ""))
+            
+            # ========== 预览区 ==========
+            preview_frame = ttk.LabelFrame(self.main_container, text="内容预览", padding=8)
+            preview_frame.grid(row=5, column=0, sticky="nsew", padx=10, pady=4)
+            
+            preview_frame.grid_rowconfigure(0, weight=1)
+            preview_frame.grid_columnconfigure(0, weight=1)
+            
+            preview_scroll = ttk.Scrollbar(preview_frame)
+            preview_scroll.pack(side="right", fill="y")
+            
+            self.preview_text = tk.Text(preview_frame, wrap="word", 
+                                       font=("微软雅黑", 11), state="normal",
+                                       yscrollcommand=preview_scroll.set)
+            self.preview_text.pack(fill="both", expand=True)
+            preview_scroll.config(command=self.preview_text.yview)
+            
+            # ========== 按钮区 ==========
+            button_frame = ttk.Frame(self.main_container)
+            button_frame.grid(row=6, column=0, sticky="ew", padx=10, pady=8)
+            
+            btn_row1 = ttk.Frame(button_frame)
+            btn_row1.pack(fill="x", pady=(0, 8))
+            
+            self.btn_generate_article = tk.Button(btn_row1, text="📝 生成文章", 
+                                                 command=self.generate_article, 
+                                                 height=2, bg="#4CAF50", fg="white", font=("微软雅黑", 10, "bold"))
+            self.btn_generate_article.pack(side="left", fill="x", expand=True, padx=4)
+            
+            self.btn_generate_images = tk.Button(btn_row1, text="🖼️ 生成图片", 
+                                                command=self.generate_images_only, 
+                                                height=2, bg="#FF9800", fg="white", font=("微软雅黑", 10, "bold"))
+            self.btn_generate_images.pack(side="left", fill="x", expand=True, padx=4)
+            
+            self.btn_publish = tk.Button(btn_row1, text="🚀 一键分发", 
+                                        command=self.publish_article, 
+                                        height=2, bg="#9C27B0", fg="white", font=("微软雅黑", 10, "bold"), state="normal")
+            self.btn_publish.pack(side="left", fill="x", expand=True, padx=4)
+            
+            btn_row2 = ttk.Frame(button_frame)
+            btn_row2.pack(fill="x")
+            
+            self.btn_save_config = tk.Button(btn_row2, text="💾 保存设置", 
+                                            command=self.save_config, height=2, font=("微软雅黑", 10))
+            self.btn_save_config.pack(side="left", fill="x", expand=True, padx=4)
+            
+            self.btn_clear = tk.Button(btn_row2, text="🗑️ 清除内容", 
+                                      command=self.clear_all, height=2, font=("微软雅黑", 10))
+            self.btn_clear.pack(side="left", fill="x", expand=True, padx=4)
+            
+            self.btn_save = tk.Button(btn_row2, text="✅ 保存文章", 
+                                     command=self.save_article, 
+                                     height=2, bg="#2196F3", fg="white", font=("微软雅黑", 10, "bold"), state="disabled")
+            self.btn_save.pack(side="right", fill="x", expand=True, padx=4)
+            
+            # ========== 状态栏 ==========
+            status_frame = ttk.Frame(self.main_container)
+            status_frame.grid(row=7, column=0, sticky="ew", padx=10, pady=4)
+            
+            self.status_lbl = ttk.Label(status_frame, text="就绪", 
+                                       font=("微软雅黑", 9), foreground="gray")
+            self.status_lbl.pack(side="left")
+            
+            # 绑定事件
+            self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+            
+            # 初始化变量
+            self.generated_article_content = ""
+            self.generated_article_title = ""
+            self.generated_images = []
+            self.is_generating = False
+            self.is_publishing = False
+            
+            if "selected_modules" in self.config:
+                self.function_modules.selected_modules = self.config["selected_modules"]
+                self.update_selected_modules_label()
+            
+            self.root.update()
+            
+        except Exception as e:
+            messagebox.showerror("初始化错误", str(e))
+            sys.exit(1)
+
+    def select_all_platforms(self):
+        """全选所有发布平台"""
+        for var in self.publish_vars.values():
+            var.set(True)
+    
+    def deselect_all_platforms(self):
+        """取消全选所有发布平台"""
+        for var in self.publish_vars.values():
+            var.set(False)
+    
+    def get_selected_platforms(self):
+        """获取选中的发布平台"""
+        selected = []
+        for platform, var in self.publish_vars.items():
+            if var.get():
+                selected.append(platform)
+        return selected
+    
+    def load_config(self):
+        """加载配置文件"""
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception as e:
+                print(f"加载配置失败: {e}")
+                return {}
+        return {}
+
+    def open_function_modules(self):
+        """打开功能模块选择窗口"""
+        FunctionModulesWindow(self.root, self.function_modules, self.on_modules_selected)
+    
+    def on_modules_selected(self, selected_modules):
+        """功能模块选择完成回调"""
+        self.function_modules.selected_modules = selected_modules
+        self.update_selected_modules_label()
+        
+        if "selected_modules" in self.config:
+            self.config["selected_modules"] = selected_modules
+    
+    def update_selected_modules_label(self):
+        """更新已选模块标签显示"""
+        if self.function_modules.selected_modules:
+            display_text = ", ".join([m.split('/')[-1] for m in self.function_modules.selected_modules[:3]])
+            if len(self.function_modules.selected_modules) > 3:
+                display_text += f" 等{len(self.function_modules.selected_modules)}个模块"
+            self.lbl_selected_modules.config(text=display_text)
+        else:
+            self.lbl_selected_modules.config(text="未选择模块")
+    
+    def save_config(self):
+        """保存完整配置"""
+        conf = {
+            "text_api_key": self.entry_text_api.get().strip(),
+            "text_model": self.combo_text_model.get(),
+            "image_api_name": self.combo_image_api.get(),
+            "image_api_key": self.entry_image_api.get().strip(),
+            "image_mode": self.var_image_mode.get(),
+            "title": self.entry_title.get().strip(),
+            "keywords": self.entry_keywords.get().strip(),
+            "word_count": self.entry_word_count.get().strip(),
+            "audience": self.combo_audience.get(),
+            "tone": self.combo_tone.get(),
+            "image_prompt": self.entry_image_prompt.get().strip(),
+            "image_count": int(self.combo_image_count.get()),
+            "image_style": self.combo_image_style.get(),
+            "image_size": self.combo_image_size.get(),
+            "selected_modules": self.function_modules.selected_modules
+        }
+        
+        # 保存发布平台设置
+        for platform, var in self.publish_vars.items():
+            conf[f"publish_{platform}"] = var.get()
+        
+        for label_text, text_widget in self.text_inputs.items():
+            conf[label_text] = text_widget.get("1.0", tk.END).strip()
+        
+        try:
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                json.dump(conf, f, ensure_ascii=False, indent=2)
+            self.update_status("配置已保存")
+            messagebox.showinfo("成功", "配置已保存到 content_config.json")
+        except Exception as e:
+            messagebox.showerror("保存失败", f"保存配置时出错: {e}")
+
+    def test_text_api(self):
+        """测试文字API"""
+        api_key = self.entry_text_api.get().strip()
+        if not api_key:
+            messagebox.showwarning("测试失败", "请输入文字API Key")
+            return
+        
+        try:
+            client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+            models = client.models.list()
+            messagebox.showinfo("测试成功", f"API Key验证成功！\n可用模型数量: {len(models.data)}")
+        except Exception as e:
+            messagebox.showerror("测试失败", f"API Key验证失败:\n{str(e)}")
+
+    def test_image_api(self):
+        """测试图片API"""
+        api_key = self.entry_image_api.get().strip()
+        if not api_key:
+            messagebox.showwarning("测试失败", "请输入图片API Key")
+            return
+        
+        messagebox.showinfo("测试提示", "图片API Key已保存，将在生成图片时验证有效性")
+
+    def generate_article(self):
+        """生成文章"""
+        if self.is_generating:
+            messagebox.showinfo("提示", "正在生成中，请稍候...")
+            return
+            
+        self.is_generating = True
+        self.btn_generate_article.config(text="🔄 生成中...", state="disabled")
+        
+        threading.Thread(target=self._generate_article_thread, daemon=True).start()
+
+    def _generate_article_thread(self):
+        """生成文章线程"""
+        try:
+            self.update_status("正在检查API Key...", "blue")
+            
+            api_key = self.entry_text_api.get().strip()
+            if not api_key:
+                self.root.after(0, lambda: messagebox.showerror("错误", "请配置文字API Key"))
+                return
+            
+            self.update_status("正在收集输入数据...", "blue")
+            title = self.entry_title.get().strip()
+            keywords = self.entry_keywords.get().strip()
+            word_count = self.entry_word_count.get().strip()
+            audience = self.combo_audience.get()
+            tone = self.combo_tone.get()
+            
+            # 获取功能模块内容
+            module_contents = []
+            for module_path in self.function_modules.selected_modules:
+                content = self.function_modules.get_module_content(module_path)
+                if content:
+                    module_contents.append(content)
+            
+            sections = {}
+            for label_text, text_widget in self.text_inputs.items():
+                sections[label_text] = text_widget.get("1.0", tk.END).strip()
+            
+            self.update_status("正在构建提示词...", "blue")
+            prompt = self.build_prompt(title, keywords, word_count, audience, tone, sections, module_contents)
+            
+            self.update_status("正在调用AI接口...", "blue")
+            client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+            
+            response = client.chat.completions.create(
+                model=self.combo_text_model.get(),
+                messages=[
+                    {"role": "system", "content": "你是一个专业的电子技术内容创作者，专攻接口保护和ESD防护。"},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.7,
+                max_tokens=int(word_count) * 2 if word_count.isdigit() else 1000
+            )
+            
+            self.update_status("正在处理AI响应...", "blue")
+            content = response.choices[0].message.content
+            
+            self.update_status("正在清理内容格式...", "blue")
+            cleaned_content = self.clean_content_format(content)
+            
+            self.root.after(0, lambda: self.update_preview(cleaned_content))
+            
+            self.update_status("生成完成", "green")
+            
+            self.root.after(0, lambda: self.btn_save.config(state="normal"))
+            self.root.after(0, lambda: self.btn_publish.config(state="normal"))
+            
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("生成错误", str(e)))
+            self.update_status("生成失败", "red")
+        finally:
+            self.is_generating = False
+            self.root.after(0, lambda: self.btn_generate_article.config(text="📝 生成文章", state="normal"))
+
+    def build_prompt(self, title, keywords, word_count, audience, tone, sections, module_contents):
+        """构建提示词 - 集成模块内容"""
+        prompt = f"""请为音特电子（YINT electronic）公司创作一篇技术文章。
+
+文章标题：{title}
+核心关键词：{keywords}
+目标读者：{audience}
+技术深度：{tone}
+字数要求：约{word_count}字
+
+要求：
+1. 文章必须专业、准确、实用，基于真实技术参数
+2. 内容聚焦技术原理、应用方案和实践经验
+3. 语言简洁明了，避免冗余
+4. 不要包含任何元数据、摘要、联系方式等信息
+5. 直接开始正文内容
+
+文章结构：
+- 引言：简要介绍技术背景和重要性
+- 技术原理：详细讲解核心技术
+- 应用方案：提供实际应用案例
+- 注意事项：列出实践中需要注意的问题
+- 总结：简要总结技术要点
+
+"""
+        
+        # 添加模块内容
+        if module_contents:
+            prompt += "\n请参考以下模块内容进行创作：\n"
+            for i, content in enumerate(module_contents, 1):
+                prompt += f"\n【模块{i}内容参考】\n{content}\n"
+        
+        # 添加用户输入的大纲
+        for section, content in sections.items():
+            if content:
+                prompt += f"\n{section}：\n{content}\n"
+        
+        prompt += "\n请直接开始正文内容，不要包含任何标题以外的元数据。"
+        
+        return prompt
+
+    def generate_images_only(self):
+        """仅生成图片"""
+        if not self.var_image_mode.get():
+            messagebox.showinfo("提示", "请先启用图片生成功能")
+            return
+        
+        messagebox.showinfo("生成图片", "图片生成功能将在后续版本中完善")
+        self.update_status("图片生成功能开发中", "blue")
+
+    def publish_article(self):
+        """一键分发文章"""
+        if not self.generated_article_content:
+            messagebox.showwarning("无内容", "请先生成文章")
+            return
+        
+        # 获取选中的发布平台
+        selected_platforms = self.get_selected_platforms()
+        
+        if not selected_platforms:
+            messagebox.showwarning("无平台选择", "请至少选择一个发布平台")
+            return
+        
+        # 显示分发信息
+        platforms_text = "、".join(selected_platforms)
+        messagebox.showinfo("一键分发", f"文章将分发到以下平台:\n\n{platforms_text}\n\n(此功能将在后续版本中完善)")
+        self.update_status(f"准备分发到{platforms_text}", "blue")
+
+    def clean_content_format(self, content):
+        """清理内容格式"""
+        content = re.sub(r'^#+\s*', '', content, flags=re.MULTILINE)
+        content = re.sub(r'\*\*(.*?)\*\*', r'\1', content)
+        content = re.sub(r'\*(.*?)\*', r'\1', content)
+        content = re.sub(r'`(.*?)`', r'\1', content)
+        
+        content = re.sub(r'\n\s*\n\s*\n+', '\n\n', content)
+        
+        return content.strip()
+
+    def update_preview(self, content):
+        """更新内容预览"""
+        self.preview_text.config(state="normal")
+        self.preview_text.delete("1.0", tk.END)
+        
+        preview_header = f"【文章预览】 {self.entry_title.get().strip()}\n"
+        
+        if self.function_modules.selected_modules:
+            preview_header += "使用的功能模块:\n"
+            for i, module_path in enumerate(self.function_modules.selected_modules, 1):
+                primary, secondary = module_path.split('/')
+                preview_header += f"  {i}. {primary} → {secondary}\n"
+            
+            preview_header += "\n模块内容概览:\n"
+            for module_path in self.function_modules.selected_modules:
+                module_content = self.function_modules.get_module_content(module_path)
+                if module_content:
+                    preview_content = module_content[:100] + "..." if len(module_content) > 100 else module_content
+                    primary, secondary = module_path.split('/')
+                    preview_header += f"  • {secondary}: {preview_content}\n"
+        
+        # 添加发布平台信息
+        selected_platforms = self.get_selected_platforms()
+        if selected_platforms:
+            preview_header += f"\n发布平台: {', '.join(selected_platforms)}\n"
+        
+        preview_header += "=" * 60 + "\n\n"
+        
+        self.preview_text.insert("1.0", preview_header)
+        self.preview_text.insert("end", content)
+        self.preview_text.config(state="normal")
+        
+        self.generated_article_content = content
+        self.generated_article_title = self.entry_title.get().strip()
+
+    def update_status(self, message, color="gray"):
+        """更新状态栏"""
+        self.root.after(0, lambda: self.status_lbl.config(text=message, foreground=color))
+
+    def save_article(self):
+        """保存文章文件"""
+        if not self.generated_article_content:
+            messagebox.showwarning("无内容", "请先生成内容")
+            return
+        
+        file_types = [
+            ("文本文件", "*.txt"),
+            ("所有文件", "*.*")
+        ]
+        
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            filetypes=file_types,
+            initialdir=DEFAULT_OUTPUT_DIR,
+            initialfile=f"{self.generated_article_title}.txt"
+        )
+        
+        if file_path:
+            try:
+                full_content = ""
+                
+                if self.function_modules.selected_modules:
+                    full_content += "=" * 60 + "\n"
+                    full_content += "使用的功能模块:\n"
+                    for module_path in self.function_modules.selected_modules:
+                        primary, secondary = module_path.split('/')
+                        full_content += f"  • {primary} - {secondary}\n"
+                    full_content += "=" * 60 + "\n\n"
+                
+                # 添加发布平台信息
+                selected_platforms = self.get_selected_platforms()
+                if selected_platforms:
+                    full_content += f"发布平台: {', '.join(selected_platforms)}\n"
+                    full_content += "-" * 40 + "\n\n"
+                
+                if self.generated_article_title:
+                    full_content += f"标题: {self.generated_article_title}\n"
+                    full_content += "-" * 40 + "\n\n"
+                
+                full_content += self.generated_article_content
+                
+                with open(file_path, 'w', encoding='utf-8') as f:
+                    f.write(full_content)
+                
+                self.log_generation(file_path)
+                
+                messagebox.showinfo("保存成功", f"文章已保存到：\n{file_path}")
+                self.update_status("文章保存成功", "green")
+                
+            except Exception as e:
+                messagebox.showerror("保存失败", f"保存文件时出错：{e}")
+
+    def log_generation(self, file_path):
+        """记录生成日志"""
+        try:
+            log_exists = os.path.exists(LOG_FILE)
+            
+            with open(LOG_FILE, 'a', newline='', encoding='utf-8') as csvfile:
+                fieldnames = ['timestamp', 'title', 'keywords', 'audience', 'tone', 
+                             'modules_count', 'modules_list', 'platforms', 'file_path']
+                writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+                
+                if not log_exists:
+                    writer.writeheader()
+                
+                modules_list = ';'.join(self.function_modules.selected_modules)
+                platforms_list = ';'.join(self.get_selected_platforms())
+                
+                writer.writerow({
+                    'timestamp': datetime.datetime.now().isoformat(),
+                    'title': self.generated_article_title,
+                    'keywords': self.entry_keywords.get().strip(),
+                    'audience': self.combo_audience.get(),
+                    'tone': self.combo_tone.get(),
+                    'modules_count': len(self.function_modules.selected_modules),
+                    'modules_list': modules_list,
+                    'platforms': platforms_list,
+                    'file_path': file_path
+                })
+        except Exception as e:
+            print(f"记录日志失败: {e}")
+
+    def clear_all(self):
+        """清空所有内容"""
+        if messagebox.askyesno("确认", "确定要清空所有内容吗？"):
+            self.preview_text.config(state="normal")
+            self.preview_text.delete("1.0", tk.END)
+            self.preview_text.config(state="normal")
+            
+            self.generated_article_content = ""
+            self.function_modules.selected_modules = []
+            self.lbl_selected_modules.config(text="未选择模块")
+            
+            self.btn_save.config(state="disabled")
+            self.btn_publish.config(state="normal")
+            self.update_status("已清空", "gray")
+
+    def on_closing(self):
+        """窗口关闭时保存配置"""
+        self.save_config()
+        self.root.destroy()
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = ContentStationApp(root)
+    root.mainloop()
